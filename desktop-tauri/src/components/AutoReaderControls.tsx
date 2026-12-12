@@ -13,6 +13,7 @@ interface AutoReaderControlsProps {
   settings: AutoReaderSettings;
   panelOpen: boolean;
   disabled?: boolean;
+  serverConfirmedFloor?: number;
   shortcutLabel: string;
   onTogglePanel: () => void;
   onClosePanel: () => void;
@@ -47,6 +48,7 @@ export const AutoReaderControls: React.FC<AutoReaderControlsProps> = ({
   settings,
   panelOpen,
   disabled = false,
+  serverConfirmedFloor = 0,
   shortcutLabel,
   onTogglePanel,
   onClosePanel,
@@ -243,6 +245,20 @@ export const AutoReaderControls: React.FC<AutoReaderControlsProps> = ({
                 }}
               />
             </div>
+            {serverConfirmedFloor > 0 && (
+              <div
+                data-testid="auto-reader-server-sync"
+                className="mt-1.5 flex items-center gap-1.5 text-[10.8px] tabular-nums"
+                style={{ color: "var(--ink-tertiary)" }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: "#29B6F6" }}
+                />
+                <span>服务端已同步已读至 #{serverConfirmedFloor} 楼</span>
+              </div>
+            )}
           </div>
 
           <div className="mt-2.5 flex items-center gap-1.5">

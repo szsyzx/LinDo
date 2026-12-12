@@ -30,11 +30,17 @@ export type TimingSendOutcome = "ok" | "retryable" | "drop";
 export interface ScreenTrackDeps {
   now?: () => number;
   sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
-  onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  onConfirmed?: (topicId: number, maxPostNumber: number, confirmedPostNumbers?: number[]) => void;
   minSendIntervalMs?: number;
   postVerifyQuietMs?: number;
   startupQuietMs?: number;
 }
+
+export type ScreenTrackConfirmedListener = (
+  topicId: number,
+  postNumbers: number[],
+  maxPostNumber: number
+) => void;
 
 interface QueuedTimingBatch {
   topicId: number;
@@ -46,7 +52,11 @@ interface QueuedTimingBatch {
 export class ScreenTrackController {
   private readonly nowFn: () => number;
   private readonly sendBatch: (payload: TimingBatchPayload) => Promise<TimingSendOutcome>;
-  private readonly onConfirmed?: (topicId: number, maxPostNumber: number) => void;
+  private readonly onConfirmed?: (
+    topicId: number,
+    maxPostNumber: number,
+    confirmedPostNumbers?: number[]
+  ) => void;
   private readonly minSendIntervalMs: number;
   private readonly postVerifyQuietMs: number;
   private readonly startupQuietUntilMs: number;
@@ -65,6 +75,8 @@ export class ScreenTrackController {
   private currentTimingsMs = new Map<number, number>();
   private totalTimingsMs = new Map<number, number>();
   private reportedReadPosts = new Set<string>();
+  private serverConfirmedPosts = new Map<number, Set<number>>();
+  private confirmedListeners = new Set<ScreenTrackConfirmedListener>();
 
   private queue: QueuedTimingBatch[] = [];
   private inFlight = false;
@@ -107,6 +119,18 @@ export class ScreenTrackController {
       out[postNum] = ms;
     }
     return out;
+  }
+
+  getServerConfirmedPosts(topicId: number): number[] {
+    const set = this.serverConfirmedPosts.get(topicId);
+    return set ? Array.from(set) : [];
+  }
+
+  subscribeConfirmed(listener: ScreenTrackConfirmedListener): () => void {
+    this.confirmedListeners.add(listener);
+    return () => {
+      this.confirmedListeners.delete(listener);
+    };
   }
 
   onTopicEntered(
@@ -314,6 +338,7 @@ export class ScreenTrackController {
     this.currentTimingsMs.clear();
     this.totalTimingsMs.clear();
     this.reportedReadPosts.clear();
+    this.serverConfirmedPosts.clear();
     this.queue = [];
     this.consecutiveFailures = 0;
     this.blockSendingUntilMs = 0;
@@ -443,15 +468,34 @@ export class ScreenTrackController {
           this.consecutiveFailures = 0;
           this.blockSendingUntilMs = 0;
           this.lastSentAtMs = this.nowFn();
+          const confirmedPostNumbers: number[] = [];
+          let confirmedSet = this.serverConfirmedPosts.get(batch.topicId);
+          if (!confirmedSet) {
+            confirmedSet = new Set<number>();
+            this.serverConfirmedPosts.set(batch.topicId, confirmedSet);
+            if (this.serverConfirmedPosts.size > 120) {
+              const oldestTopicId = this.serverConfirmedPosts.keys().next().value;
+              if (oldestTopicId !== undefined) this.serverConfirmedPosts.delete(oldestTopicId);
+            }
+          }
           for (const [postNum] of headEntries) {
             this.reportedReadPosts.add(`${batch.topicId}:${postNum}`);
+            confirmedSet.add(postNum);
+            confirmedPostNumbers.push(postNum);
           }
           if (this.reportedReadPosts.size > 2_000) {
             const firstKey = this.reportedReadPosts.values().next().value;
             if (firstKey) this.reportedReadPosts.delete(firstKey);
           }
           if (maxPostNum > 0) {
-            this.onConfirmed?.(batch.topicId, maxPostNum);
+            this.onConfirmed?.(batch.topicId, maxPostNum, confirmedPostNumbers);
+            for (const listener of this.confirmedListeners) {
+              try {
+                listener(batch.topicId, confirmedPostNumbers, maxPostNum);
+              } catch {
+                // isolate subscriber errors
+              }
+            }
           }
         } else if (outcome === "retryable") {
           const nextRetries = batch.retries + 1;

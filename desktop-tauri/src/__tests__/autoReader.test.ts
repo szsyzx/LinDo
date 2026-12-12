@@ -42,6 +42,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 }));
 
 import { TopicReaderPane } from "../components/TopicReaderPane";
+import { desktopScreenTrack } from "../lib/api";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -743,5 +744,102 @@ describe("Windows Auto-Reader Engine & Reader Integration", () => {
     });
     const btn2 = el.querySelector<HTMLButtonElement>('[data-testid="auto-reader-primary-btn"]');
     expect(btn2?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("shows blue unread dot after floor date (including floor #1) and fades it only after /topics/timings 200 OK", async () => {
+    vi.useFakeTimers();
+    // Advance past desktopScreenTrack's v1.1.64 15s startup quiet window before entering the topic.
+    vi.setSystemTime(Date.now() + 20_000);
+    desktopScreenTrack.resetAll();
+    const timingCalls: Array<{ url: string; body: Record<string, string> }> = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "site_request" && String(args?.url ?? "").includes("/topics/timings")) {
+        timingCalls.push({ url: String(args.url), body: args.form ?? args.body ?? {} });
+        return { status: 200, body: "", isChallenge: false, isUnauthenticated: false };
+      }
+      return { status: 200, body: "{}", isChallenge: false, isUnauthenticated: false };
+    });
+
+    const summary = makeSummary(9101, 2);
+    const detail: TopicDetailModel = {
+      id: 9101,
+      title: "Unread Blue Dot Sync Topic",
+      categoryId: 4,
+      categoryName: "开发调优",
+      categoryColorHex: "#3B82F6",
+      tags: [],
+      postsCount: 2,
+      highestPostNumber: 2,
+      lastReadPostNumber: null,
+      views: 88,
+      likeCount: 0,
+      bookmarked: false,
+      closed: false,
+      archived: false,
+      notificationLevel: 1,
+      streamIds: [91011, 91012],
+      opUsername: "opuser",
+      hasSummary: false,
+      posts: [
+        { ...makePost(1, 91011), isRead: false },
+        { ...makePost(2, 91012), isRead: false },
+      ],
+    };
+
+    const el = mountElement(
+      React.createElement(TopicReaderPane, {
+        summary,
+        detail,
+        isLoading: false,
+        errorMessage: null,
+        targetFloor: null,
+        targetJumpNonce: 0,
+        onlyOpFilter: false,
+        isAuthorized: true,
+        confirmedReadFloor: 1, // Even if local cache already bumped to 1, server-unread floor #1 still shows & rushes timings.
+        currentUser: {
+          userId: 99,
+          username: "viewer",
+          displayName: "Viewer",
+          avatarTemplate: "",
+          trustLevel: 2,
+        },
+        showBackButton: false,
+        onBack: vi.fn(),
+        onRefresh: vi.fn().mockResolvedValue(undefined),
+        onToggleOnlyOp: vi.fn(),
+        onAppendPosts: vi.fn(),
+        onOpenComposer: vi.fn(),
+        onInspectUser: vi.fn(),
+        onOpenImageLightbox: vi.fn(),
+        onNavigateTopicLink: vi.fn(),
+        onRequestGuestLogin: vi.fn(),
+        onTriggerVerify: vi.fn(),
+        onFloorSeen: vi.fn(),
+      })
+    );
+
+    const dot1 = el.querySelector<HTMLElement>('[data-unread-dot="1"]');
+    const dot2 = el.querySelector<HTMLElement>('[data-unread-dot="2"]');
+    expect(dot1).not.toBeNull();
+    expect(dot2).not.toBeNull();
+    expect(dot1!.dataset.readConfirmed).toBe("false");
+    expect(dot1!.style.opacity).toBe("1");
+
+    // Advance past 1s dwell tick so desktopScreenTrack rushes POST /topics/timings and receives 200 OK.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+
+    expect(timingCalls.length).toBeGreaterThanOrEqual(1);
+    expect(timingCalls[0].url).toBe("https://linux.do/topics/timings");
+    expect(el.querySelector<HTMLElement>('[data-unread-dot="1"]')?.dataset.readConfirmed).toBe("true");
+    expect(el.querySelector<HTMLElement>('[data-unread-dot="1"]')?.style.opacity).toBe("0");
+
+    // Open auto-reader panel and verify server-confirmed progress line is displayed.
+    const settingsBtn = el.querySelector<HTMLButtonElement>('[data-testid="auto-reader-settings-btn"]')!;
+    act(() => settingsBtn.click());
+    expect(el.querySelector('[data-testid="auto-reader-server-sync"]')?.textContent).toContain("#1 楼");
+    desktopScreenTrack.resetAll();
   });
 });

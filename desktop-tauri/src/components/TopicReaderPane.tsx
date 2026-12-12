@@ -1544,6 +1544,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [locallyViewedFloors, setLocallyViewedFloors] = useState<Set<number>>(() => new Set());
   const locallyViewedRef = useRef<Set<number>>(new Set());
+  const [serverConfirmedFloors, setServerConfirmedFloors] = useState<Set<number>>(() =>
+    new Set(detail?.id ? desktopScreenTrack.getServerConfirmedPosts(detail.id) : [])
+  );
+  const [serverConfirmedMaxFloor, setServerConfirmedMaxFloor] = useState<number>(() => {
+    if (!detail?.id) return 0;
+    const prevConfirmed = desktopScreenTrack.getServerConfirmedPosts(detail.id);
+    return prevConfirmed.reduce((m, n) => Math.max(m, n), detail.lastReadPostNumber ?? 0);
+  });
   const confirmedReadFloorRef = useRef(confirmedReadFloor);
   confirmedReadFloorRef.current = confirmedReadFloor;
   // Lock initial read baseline per opened topic so `onFloorSeen` updating `confirmedReadFloor` in the parent
@@ -2412,6 +2420,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     attemptedParentFloorsRef.current = new Set();
     locallyViewedRef.current = new Set();
     setLocallyViewedFloors(new Set());
+    setServerConfirmedFloors(new Set());
+    setServerConfirmedMaxFloor(0);
   }, [summary?.id, cancelActiveJumpWatch]);
 
   useEffect(() => {
@@ -2828,7 +2838,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       const atEdge = container.scrollTop > 0 && distBottom <= 2 && visibleNow.length > 0;
       if (atEdge) bestFloor = visibleNow[visibleNow.length - 1];
       if (isAuthorized && visibleNow.length > 0) {
-        desktopScreenTrack.updateVisiblePosts(visibleNow, confirmedReadFloorRef.current);
+        // Use server-reported lastReadPostNumber (NOT local unconfirmed readFloors) so newly visible
+        // unread floors reliably trigger Discourse's 1s unread rush to POST /topics/timings.
+        desktopScreenTrack.updateVisiblePosts(visibleNow, curDetail.lastReadPostNumber ?? 0);
       }
 
       if (visibleNow.length && bestFloor > 0 && container.clientHeight > 0) {
@@ -2958,10 +2970,34 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     // 增强阅读弹窗展示时首页阅读器处于被遮挡状态，不再启动或保持阅读计时。
     if (!isAuthorized || !topicId || pauseReaderTracking) return;
     const initialFloor = targetFloor && targetFloor > 0 ? targetFloor : detail?.posts[0]?.postNumber ?? 1;
+    const existingConfirmed = desktopScreenTrack.getServerConfirmedPosts(topicId);
+    setServerConfirmedFloors(new Set(existingConfirmed));
+    setServerConfirmedMaxFloor(
+      existingConfirmed.reduce((m, n) => Math.max(m, n), detail?.lastReadPostNumber ?? 0)
+    );
+    const unsubConfirmed = desktopScreenTrack.subscribeConfirmed(
+      (confirmedTopicId, postNumbers, maxPostNum) => {
+        if (confirmedTopicId !== topicId) return;
+        setServerConfirmedFloors((prev) => {
+          let changed = false;
+          for (const n of postNumbers) {
+            if (!prev.has(n)) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return prev;
+          const next = new Set(prev);
+          for (const n of postNumbers) next.add(n);
+          return next;
+        });
+        setServerConfirmedMaxFloor((prev) => Math.max(prev, maxPostNum));
+      }
+    );
     desktopScreenTrack.onTopicEntered(
       topicId,
       [initialFloor],
-      Math.max(detail?.lastReadPostNumber ?? 0, confirmedReadFloorRef.current)
+      detail?.lastReadPostNumber ?? 0
     );
     const initiallyVisible = typeof document === "undefined" ? true : !document.hidden;
     desktopScreenTrack.setDocumentVisible(initiallyVisible);
@@ -3002,6 +3038,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     window.addEventListener("keydown", onUserActivity, { passive: true });
     return () => {
       stopTick();
+      unsubConfirmed();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pointerdown", onUserActivity);
       window.removeEventListener("keydown", onUserActivity);
@@ -3024,8 +3061,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const autoReaderSessionRef = useRef<HumanAutoReaderSession | null>(null);
   const autoStartedTopicIdRef = useRef<number | null>(null);
 
-  const lastFloorRef = useRef(lastFloor);
-  lastFloorRef.current = lastFloor;
   const unavailableGapPostsRef = useRef(unavailableGapPosts);
   unavailableGapPostsRef.current = unavailableGapPosts;
   const onlyOpFilterRef = useRef(onlyOpFilter);
@@ -3147,7 +3182,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           if (isAuthorizedRef.current) {
             desktopScreenTrack.markUserActivity();
             if (visibleFloors.length > 0) {
-              desktopScreenTrack.updateVisiblePosts(visibleFloors, confirmedReadFloorRef.current);
+              desktopScreenTrack.updateVisiblePosts(
+                visibleFloors,
+                curDetail.lastReadPostNumber ?? 0
+              );
             }
           }
         },
@@ -5461,24 +5499,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       className="ml-auto flex max-w-full shrink-0 items-center gap-1.5 text-[11.5px] tabular-nums"
                       style={{ color: "var(--ink-tertiary)" }}
                     >
-                      {isAuthorized &&
-                        post.isRead === false &&
-                        post.postNumber > baselineReadFloor && (
-                          <span
-                            title="未读新楼层"
-                            className="h-[5px] w-[5px] rounded-full pointer-events-none"
-                            style={{
-                              backgroundColor:
-                                "color-mix(in srgb, var(--brand-gold) 76%, var(--ink-secondary))",
-                              opacity:
-                                locallyViewedFloors.has(post.postNumber) ||
-                                post.postNumber <= confirmedReadFloor
-                                  ? 0
-                                  : 0.58,
-                              transition: "opacity 2600ms cubic-bezier(0.42, 0, 0.2, 1)",
-                            }}
-                          />
-                        )}
                       {(post.version ?? 1) > 1 && post.canViewEditHistory !== false && (
                         <button
                           type="button"
@@ -5493,14 +5513,40 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                           <span>{(post.version ?? 2) - 1}</span>
                         </button>
                       )}
-                      {exactTime ? (
-                        <ExactFloorTime floor={post.postNumber} iso={exactTime} />
-                      ) : (
-                        <>
-                          <span>{formatPostTime(post.createdAt, false)}</span>
-                          <span>#{post.postNumber}</span>
-                        </>
-                      )}
+                      {(() => {
+                        const unreadBlueDot =
+                          isAuthorized && post.isRead === false ? (
+                            <span
+                              data-unread-dot={post.postNumber}
+                              data-read-confirmed={
+                                serverConfirmedFloors.has(post.postNumber) ? "true" : "false"
+                              }
+                              title={
+                                serverConfirmedFloors.has(post.postNumber)
+                                  ? "已向服务器同步阅读进度"
+                                  : "未读楼层（停留片刻自动同步已读）"
+                              }
+                              className="inline-block h-[7px] w-[7px] shrink-0 rounded-full pointer-events-none"
+                              style={{
+                                backgroundColor: "#29B6F6",
+                                opacity: serverConfirmedFloors.has(post.postNumber) ? 0 : 1,
+                                transition: "opacity 750ms ease-out",
+                              }}
+                            />
+                          ) : null;
+                        return exactTime ? (
+                          <>
+                            <ExactFloorTime floor={post.postNumber} iso={exactTime} />
+                            {unreadBlueDot}
+                          </>
+                        ) : (
+                          <>
+                            <span>{formatPostTime(post.createdAt, false)}</span>
+                            {unreadBlueDot}
+                            <span>#{post.postNumber}</span>
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -7544,6 +7590,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           settings={autoReaderSettings}
           panelOpen={autoReaderPanelOpen}
           disabled={!detail || detail.posts.length === 0 || isLoading}
+          serverConfirmedFloor={isAuthorized ? serverConfirmedMaxFloor : 0}
           shortcutLabel="Alt+R"
           onTogglePanel={() => {
             setFloorNavOpen(false);
