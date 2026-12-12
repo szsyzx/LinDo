@@ -126,6 +126,17 @@ import {
   type InlineReplyJumpTarget,
   shouldAnchorMiddleGapFromBelow,
 } from "../lib/postReplyJump";
+import {
+  createIdleAutoReaderSnapshot,
+  getNextMissingStreamPostIds,
+  HumanAutoReaderSession,
+  loadAutoReaderSettings,
+  saveAutoReaderSettings,
+  subscribeAutoReaderSettings,
+  type AutoReaderSettings,
+  type AutoReaderSnapshot,
+} from "../lib/autoReader";
+import { AutoReaderControls } from "./AutoReaderControls";
 
 interface TopicReaderPaneProps {
   expandFloorRepliesByDefault?: boolean;
@@ -1527,9 +1538,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [loadingParentFloors, setLoadingParentFloors] = useState<Set<number>>(() => new Set());
   const [returnFloor, setReturnFloor] = useState<number | null>(null);
   const attemptedParentFloorsRef = useRef<Set<number>>(new Set());
-  const jumpToFloorRef = useRef<(floorNum: number, returnFromFloor?: number, clearReturn?: boolean) => void>(
-    () => {}
-  );
+  const jumpToFloorRef = useRef<
+    (floorNum: number, returnFromFloor?: number, clearReturn?: boolean) => Promise<void> | void
+  >(() => {});
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [locallyViewedFloors, setLocallyViewedFloors] = useState<Set<number>>(() => new Set());
   const locallyViewedRef = useRef<Set<number>>(new Set());
@@ -2999,6 +3010,324 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detail?.id, isAuthorized, pauseReaderTracking]);
 
+  // Human-like auto-reader engine: simulates reading from floor #1 to the last floor while
+  // seamlessly feeding Discourse ScreenTrack dwell timings and auto-paginating long topics.
+  const [autoReaderSettings, setAutoReaderSettings] = useState<AutoReaderSettings>(() =>
+    loadAutoReaderSettings()
+  );
+  const autoReaderSettingsRef = useRef(autoReaderSettings);
+  autoReaderSettingsRef.current = autoReaderSettings;
+  const [autoReaderPanelOpen, setAutoReaderPanelOpen] = useState(false);
+  const [autoReaderSnapshot, setAutoReaderSnapshot] = useState<AutoReaderSnapshot>(() =>
+    createIdleAutoReaderSnapshot(1, lastFloor)
+  );
+  const autoReaderSessionRef = useRef<HumanAutoReaderSession | null>(null);
+  const autoStartedTopicIdRef = useRef<number | null>(null);
+
+  const lastFloorRef = useRef(lastFloor);
+  lastFloorRef.current = lastFloor;
+  const unavailableGapPostsRef = useRef(unavailableGapPosts);
+  unavailableGapPostsRef.current = unavailableGapPosts;
+  const onlyOpFilterRef = useRef(onlyOpFilter);
+  onlyOpFilterRef.current = onlyOpFilter;
+  const summaryFilterRef = useRef(summaryFilter);
+  summaryFilterRef.current = summaryFilter;
+  const isAuthorizedRef = useRef(isAuthorized);
+  isAuthorizedRef.current = isAuthorized;
+  const pauseLiveUpdatesRef = useRef(pauseLiveUpdates);
+  pauseLiveUpdatesRef.current = pauseLiveUpdates;
+  const cfAttentionNeededRef = useRef(Boolean(cfAttentionNeeded));
+  cfAttentionNeededRef.current = Boolean(cfAttentionNeeded);
+  const isFilterSwitchingRef = useRef(isFilterSwitching);
+  isFilterSwitchingRef.current = isFilterSwitching;
+  const summaryHighestPostNumberRef = useRef(summary?.highestPostNumber);
+  summaryHighestPostNumberRef.current = summary?.highestPostNumber;
+
+  useEffect(() => {
+    return subscribeAutoReaderSettings((next) => {
+      setAutoReaderSettings(next);
+      autoReaderSessionRef.current?.updateSettings(next);
+    });
+  }, []);
+
+  const handleUpdateAutoReaderSettings = useCallback((patch: Partial<AutoReaderSettings>) => {
+    const saved = saveAutoReaderSettings(patch);
+    setAutoReaderSettings(saved);
+    autoReaderSessionRef.current?.updateSettings(saved);
+  }, []);
+
+  useEffect(() => {
+    const session = new HumanAutoReaderSession(
+      {
+        getContainer: () => scrollContainerRef.current,
+        getHeaderHeight: () => headerHeightRef.current,
+        getDetail: () => detailRef.current,
+        getLastFloor: () => lastFloorRef.current,
+        getUnavailableGapPosts: () => unavailableGapPostsRef.current,
+        isFiltered: () => ({
+          onlyOp: onlyOpFilterRef.current,
+          summary: summaryFilterRef.current,
+        }),
+        isLoadingMoreBottom: () => loadingMoreBottomRef.current,
+        isBlocked: () => ({
+          hidden: typeof document !== "undefined" ? Boolean(document.hidden) : false,
+          overlayActive: pauseLiveUpdatesRef.current || isFilterSwitchingRef.current,
+          cfAttention: cfAttentionNeededRef.current,
+        }),
+        jumpToFirstFloor: async () => {
+          const curDetail = detailRef.current;
+          const container = scrollContainerRef.current;
+          if (
+            curDetail?.posts[0]?.postNumber === 1 &&
+            container?.querySelector<HTMLElement>('[data-floor="1"]')
+          ) {
+            return true;
+          }
+          try {
+            await jumpToFloorRef.current(1, undefined, true);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        loadNextPostsBatch: async () => {
+          if (loadingMoreBottomRef.current) return "busy";
+          const curDetail = detailRef.current;
+          if (!curDetail) return "none";
+          const nextIds = getNextMissingStreamPostIds(
+            curDetail,
+            unavailableGapPostsRef.current,
+            onlyOpFilterRef.current,
+            summaryFilterRef.current,
+            20
+          );
+          if (nextIds.length === 0) return "none";
+          loadingMoreBottomRef.current = true;
+          setLoadingMoreBottom(true);
+          try {
+            const effLastRead = Math.max(
+              curDetail.lastReadPostNumber ?? 0,
+              confirmedReadFloorRef.current
+            );
+            const more = await fetchPostsByIds(
+              curDetail.id,
+              nextIds,
+              knownAuthorBadgesRef.current,
+              effLastRead > 0 ? effLastRead : curDetail.lastReadPostNumber
+            );
+            if (detailRef.current?.id !== curDetail.id) return "none";
+            const returned = new Set(more.map((p) => p.id));
+            const omitted = nextIds.filter((id) => !returned.has(id));
+            if (omitted.length > 0) {
+              setUnavailableGapPosts((prev) => new Set([...prev, ...omitted]));
+            }
+            if (more.length > 0) {
+              onAppendPostsRef.current(more, "after");
+              return "loaded";
+            }
+            return omitted.length > 0 ? "loaded" : "none";
+          } catch {
+            return "error";
+          } finally {
+            loadingMoreBottomRef.current = false;
+            setLoadingMoreBottom(false);
+          }
+        },
+        notifyReadingActivity: (visibleFloors, primaryFloor) => {
+          const curDetail = detailRef.current;
+          if (!curDetail) return;
+          const curLast = Math.max(1, lastFloorRef.current);
+          const safeFloor = Math.min(Math.max(1, primaryFloor), curLast);
+          if (safeFloor !== visibleFloorRef.current) {
+            visibleFloorRef.current = safeFloor;
+            if (floorBadgeTextRef.current) {
+              floorBadgeTextRef.current.textContent = `${safeFloor} / ${curLast} 楼`;
+            }
+          }
+          if (isAuthorizedRef.current) {
+            desktopScreenTrack.markUserActivity();
+            if (visibleFloors.length > 0) {
+              desktopScreenTrack.updateVisiblePosts(visibleFloors, confirmedReadFloorRef.current);
+            }
+          }
+        },
+        flushReadingProgress: async (finalFloor) => {
+          const curDetail = detailRef.current;
+          if (!curDetail) return;
+          if (isAuthorizedRef.current) {
+            desktopScreenTrack.markUserActivity();
+            await desktopScreenTrack.flushNow();
+          }
+          const effectiveFloor = resolveEffectiveViewedFloor({
+            rawMaxFloor: finalFloor,
+            posts: curDetail.posts,
+            streamIds: curDetail.streamIds,
+            onlyOpFilter: onlyOpFilterRef.current,
+            summaryFilter: summaryFilterRef.current,
+            topicHighestPostNumber: summaryHighestPostNumberRef.current,
+            detailHighestPostNumber: curDetail.highestPostNumber,
+            detailPostsCount: curDetail.postsCount,
+          });
+          onFloorSeenRef.current(curDetail.id, effectiveFloor);
+        },
+        onSnapshot: (snap) => {
+          setAutoReaderSnapshot(snap);
+        },
+        onToast: (msg) => {
+          setToastMsg(msg);
+        },
+      },
+      autoReaderSettingsRef.current
+    );
+
+    autoReaderSessionRef.current = session;
+    return () => {
+      session.dispose();
+      if (autoReaderSessionRef.current === session) {
+        autoReaderSessionRef.current = null;
+      }
+    };
+  }, []);
+
+  // Stop auto-reader cleanly on topic switch so stale timers never scroll a newly opened topic.
+  useEffect(() => {
+    autoReaderSessionRef.current?.stop();
+    setAutoReaderPanelOpen(false);
+    setAutoReaderSnapshot(createIdleAutoReaderSnapshot(1, Math.max(1, lastFloorRef.current)));
+    autoStartedTopicIdRef.current = null;
+  }, [summary?.id]);
+
+  // Keep targetLastFloor fresh while idle or when a topic grows.
+  useEffect(() => {
+    setAutoReaderSnapshot((prev) =>
+      prev.targetLastFloor === lastFloor
+        ? prev
+        : { ...prev, targetLastFloor: Math.max(1, lastFloor) }
+    );
+  }, [lastFloor]);
+
+  // Auto-pause on document hide / modal overlay / CF attention, auto-resume when clear.
+  useEffect(() => {
+    autoReaderSessionRef.current?.notifyEnvironmentChange();
+  }, [pauseLiveUpdates, cfAttentionNeeded, isFilterSwitching]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      autoReaderSessionRef.current?.notifyEnvironmentChange();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // Yield control immediately whenever the user scrolls via wheel, touch, scrollbar drag, or nav keys.
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(el.isContentEditable)
+      );
+    };
+    const onWheel = () => {
+      autoReaderSessionRef.current?.notifyManualInteraction();
+    };
+    const onTouchStart = () => {
+      autoReaderSessionRef.current?.notifyManualInteraction();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      // Dragging the native vertical scrollbar track on the right edge immediately pauses auto-read.
+      if (rect.width > 0 && e.clientX >= rect.right - 16) {
+        autoReaderSessionRef.current?.notifyManualInteraction();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "r") {
+        if (!detailRef.current || detailRef.current.posts.length === 0) return;
+        e.preventDefault();
+        const session = autoReaderSessionRef.current;
+        if (!session) return;
+        const st = session.getSnapshot().status;
+        if (st === "preparing" || st === "reading" || st === "scrolling" || st === "waiting_posts") {
+          session.pause("manual_pause");
+        } else if (st === "paused") {
+          session.resume();
+        } else {
+          session.start({ fromFirstFloor: autoReaderSettingsRef.current.startFromFirstFloor });
+        }
+        return;
+      }
+      if (
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.key === "PageDown" ||
+          e.key === "PageUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "ArrowUp" ||
+          e.key === "Home" ||
+          e.key === "End" ||
+          e.key === " ")
+      ) {
+        autoReaderSessionRef.current?.notifyManualInteraction();
+      }
+    };
+    container.addEventListener("wheel", onWheel, { passive: true });
+    container.addEventListener("touchstart", onTouchStart, { passive: true });
+    container.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      container.removeEventListener("wheel", onWheel);
+      container.removeEventListener("touchstart", onTouchStart);
+      container.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [summary?.id]);
+
+  // Optional "Auto-start reading from floor #1 when opening a topic" mode.
+  useEffect(() => {
+    if (!autoReaderSettings.autoStartOnOpen) return;
+    if (
+      !summary?.id ||
+      !detail ||
+      detail.id !== summary.id ||
+      detail.posts.length === 0 ||
+      isLoading ||
+      isFilterSwitching ||
+      Boolean(errorMessage) ||
+      pauseLiveUpdates ||
+      Boolean(cfAttentionNeeded)
+    ) {
+      return;
+    }
+    if (autoStartedTopicIdRef.current === detail.id) return;
+    autoStartedTopicIdRef.current = detail.id;
+    const topicId = detail.id;
+    const timer = setTimeout(() => {
+      if (detailRef.current?.id !== topicId) return;
+      autoReaderSessionRef.current?.start({ fromFirstFloor: true, silent: true });
+    }, 520);
+    return () => clearTimeout(timer);
+  }, [
+    autoReaderSettings.autoStartOnOpen,
+    summary?.id,
+    detail?.id,
+    detail?.posts.length,
+    isLoading,
+    isFilterSwitching,
+    errorMessage,
+    pauseLiveUpdates,
+    cfAttentionNeeded,
+  ]);
+
   // Passive, zero-interference text selection quote (`引用并回复`): never runs while pointer is dragging!
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -3545,6 +3874,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   function selectFloor(floor: number, mode: "exact" | "nearest" | "last" = "exact") {
     if (!Number.isSafeInteger(floor) || floor < 1) return;
+    autoReaderSessionRef.current?.notifyManualInteraction();
     setFloorNavOpen(false);
     floorNavButtonRef.current?.focus({ preventScroll: true });
     void jumpToFloor(floor, undefined, false, mode);
@@ -4437,6 +4767,45 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           >
             {copiedLink ? <LinDoIcons.Check size={14} /> : <LinDoIcons.Link size={14} />}
             <span>{copiedLink ? "已复制链接" : "复制链接"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMoreMenuOpen(false);
+              setFloorNavOpen(false);
+              const st = autoReaderSnapshot.status;
+              if (
+                st === "preparing" ||
+                st === "reading" ||
+                st === "scrolling" ||
+                st === "waiting_posts"
+              ) {
+                autoReaderSessionRef.current?.stop();
+              } else {
+                autoReaderSessionRef.current?.start({ fromFirstFloor: true });
+              }
+            }}
+            className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1"
+            style={{
+              color:
+                autoReaderSnapshot.status === "preparing" ||
+                autoReaderSnapshot.status === "reading" ||
+                autoReaderSnapshot.status === "scrolling" ||
+                autoReaderSnapshot.status === "waiting_posts"
+                  ? "var(--brand-gold)"
+                  : "var(--ink-primary)",
+            }}
+          >
+            <LinDoIcons.BookOpen size={14} />
+            <span>
+              {autoReaderSnapshot.status === "preparing" ||
+              autoReaderSnapshot.status === "reading" ||
+              autoReaderSnapshot.status === "scrolling" ||
+              autoReaderSnapshot.status === "waiting_posts"
+                ? "停止自动阅读"
+                : "从 1 楼自动阅读"}
+            </span>
           </button>
 
           <button
@@ -7170,6 +7539,30 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             <span>{loadingOpEdit ? "加载…" : "主贴"}</span>
           </button>
         )}
+        <AutoReaderControls
+          snapshot={autoReaderSnapshot}
+          settings={autoReaderSettings}
+          panelOpen={autoReaderPanelOpen}
+          disabled={!detail || detail.posts.length === 0 || isLoading}
+          shortcutLabel="Alt+R"
+          onTogglePanel={() => {
+            setFloorNavOpen(false);
+            setAutoReaderPanelOpen((v) => !v);
+          }}
+          onClosePanel={() => setAutoReaderPanelOpen(false)}
+          onStartFromFirst={() => {
+            setFloorNavOpen(false);
+            autoReaderSessionRef.current?.start({ fromFirstFloor: true });
+          }}
+          onStartFromCurrent={() => {
+            setFloorNavOpen(false);
+            autoReaderSessionRef.current?.start({ fromFirstFloor: false });
+          }}
+          onPause={() => autoReaderSessionRef.current?.pause("manual_pause")}
+          onResume={() => autoReaderSessionRef.current?.resume()}
+          onStop={() => autoReaderSessionRef.current?.stop()}
+          onUpdateSettings={handleUpdateAutoReaderSettings}
+        />
         {/* 一体化三段式楼层导航胶囊（对齐移动端 TopicFloorCounterButton：[ ⤒ 回顶 | 当前 / 总楼 | ⤓ 回底 ]） */}
         <div
           data-floor-navigation=""
@@ -7190,6 +7583,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 aria-label="回到首楼顶部"
                 disabled={currentVisibleFloor <= 1 && !headlineAboveToolbar}
                 onClick={() => {
+                  setAutoReaderPanelOpen(false);
                   setFloorNavOpen(false);
                   handleQuickJumpToTop();
                 }}
@@ -7283,6 +7677,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const cur = visibleFloorRef.current;
               setCurrentVisibleFloor(cur);
               setFloorInputVal(String(cur));
+              setAutoReaderPanelOpen(false);
               setFloorNavOpen((v) => !v);
             }}
             className={`lindo-interactive inline-flex h-full items-center gap-1 cursor-pointer ${

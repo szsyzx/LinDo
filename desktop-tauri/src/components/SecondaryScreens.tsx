@@ -12,6 +12,14 @@ import { KeyboardIcon, ShortcutGuide } from "./ShortcutGuide";
 import { BookmarkReminderModal } from "./ReaderEnhancements";
 import { ingestBookmarkNamesIntoHistory, parseBookmarkName } from "../lib/bookmarkTags";
 import { discoverSectionOrder } from "../lib/customization";
+import {
+  AUTO_READER_SPEED_PRESETS,
+  loadAutoReaderSettings,
+  saveAutoReaderSettings,
+  subscribeAutoReaderSettings,
+  type AutoReaderSettings,
+  type AutoReaderSpeed,
+} from "../lib/autoReader";
 import type { DiscoverSectionId, ProfileWorkbenchSection } from "../lib/types";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -5010,6 +5018,13 @@ export const ProfileSettingsView: React.FC<{
   const [expandedRow, setExpandedRow] = useState<
     "appearance" | "themeStyle" | "colorScheme" | "theme" | "density" | "font" | "shortcuts" | null
   >(null);
+  const [autoReaderSettings, setAutoReaderSettings] = useState<AutoReaderSettings>(() =>
+    loadAutoReaderSettings()
+  );
+  useEffect(() => subscribeAutoReaderSettings(setAutoReaderSettings), []);
+  const updateAutoReaderSettings = useCallback((patch: Partial<AutoReaderSettings>) => {
+    setAutoReaderSettings(saveAutoReaderSettings(patch));
+  }, []);
   const [subSheet, setSubSheet] = useState<
     | "bookmarks"
     | "history"
@@ -6023,8 +6038,44 @@ export const ProfileSettingsView: React.FC<{
               onChange={(enhanceReading) =>
                 onUpdatePreferences({ ...preferences, enhanceReading })
               }
-              hideDivider
             />
+            <ToggleSettingRow
+              icon={<LinDoIcons.Sparkles size={19} />}
+              title="打开帖子自动从 1 楼模拟阅读"
+              statusNote={`默认节奏：${AUTO_READER_SPEED_PRESETS[autoReaderSettings.speed].label}`}
+              info="打开话题时自动模拟真人从 1 楼滚动阅读至末楼并上报阅读时长，在阅读页可随时按 Alt+R 启停。"
+              checked={autoReaderSettings.autoStartOnOpen}
+              hideDivider={!autoReaderSettings.autoStartOnOpen}
+              onChange={(autoStartOnOpen) => updateAutoReaderSettings({ autoStartOnOpen })}
+            />
+            {autoReaderSettings.autoStartOnOpen && (
+              <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-[12px]">
+                <span style={{ color: "var(--ink-secondary)" }}>自动阅读节奏</span>
+                <div className="flex items-center gap-1">
+                  {(["slow", "normal", "fast"] as AutoReaderSpeed[]).map((speedId) => {
+                    const selected = autoReaderSettings.speed === speedId;
+                    return (
+                      <button
+                        key={speedId}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => updateAutoReaderSettings({ speed: speedId })}
+                        className="lindo-interactive rounded-lg px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: selected ? "var(--active-chip-bg)" : "var(--card-surface)",
+                          color: selected ? "var(--active-chip-text)" : "var(--ink-secondary)",
+                          border: selected
+                            ? "0.5px solid var(--brand-gold)"
+                            : "0.5px solid var(--hairline)",
+                        }}
+                      >
+                        {AUTO_READER_SPEED_PRESETS[speedId].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 5. 导航与交互 */}
